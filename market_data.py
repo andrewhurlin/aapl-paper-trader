@@ -2,7 +2,7 @@ import os
 import requests
 import pandas as pd
 
-BASE_URL = "https://sandbox.tradier.com/v1"
+BASE_URL = "https://api.tradier.com/v1"
 
 
 def get_one_minute_bars(symbol, start, end):
