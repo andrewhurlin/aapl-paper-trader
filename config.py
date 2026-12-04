@@ -9,7 +9,7 @@ ATR_PERIOD = 20
 ATR_ALPHA = 1.0 / ATR_PERIOD      # 0.05 (Wilder's smoothing)
 SIGNAL_THRESHOLD = 0.89533584
 REQUIRED_STREAK = 2
-MIN_WARMUP_BARS = 2
+MIN_WARMUP_BARS = 20
 LONG_ONLY = True                  # Disables SHORT signals
 
 # Account & costs
