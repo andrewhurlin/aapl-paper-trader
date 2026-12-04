@@ -83,7 +83,8 @@ def test_streak_resets_across_missing_minute_gap():
 
 
 def test_causal_no_lookahead():
-    closes = [100.0, 100.2, 100.5, 101.2, 102.4, 101.0, 99.5]
+    warmup = max(config.MIN_WARMUP_BARS, 2)
+    closes = [100.0] * (warmup - 1) + [100.0, 100.2, 100.5, 101.2, 102.4, 101.0, 99.5]
     full_df = _make_bars(closes)
     for i in range(1, len(full_df)):
         prefix_sig = get_signal(full_df.iloc[: i + 1])
@@ -101,12 +102,12 @@ def test_long_only_and_cash_guard():
 
 
 def test_backtest_end_to_end(tmp_path):
-    # Strong upward move triggers LONG entry on bar 3 open (103.0), exits bar 4 close (105.0)
+    warmup = max(config.MIN_WARMUP_BARS, 2)
     df = _make_bars(
-        closes=[100.0, 101.0, 102.5, 103.5, 105.0],
-        opens=[100.0, 100.5, 101.5, 103.0, 104.0],
-        highs=[100.2, 101.2, 102.7, 103.7, 105.2],
-        lows=[99.8, 100.3, 101.3, 102.8, 103.8],
+        closes=[100.0] * (warmup - 1) + [100.1, 100.4, 102.5],
+        opens=[100.0] * (warmup - 1) + [100.0, 100.1, 100.5],
+        highs=[100.1] * (warmup - 1) + [100.2, 100.5, 102.6],
+        lows=[99.9] * (warmup - 1) + [100.0, 100.1, 100.4],
     )
     df["session"] = "2026-12-03"
     log_path = tmp_path / "bt.csv"
@@ -114,7 +115,7 @@ def test_backtest_end_to_end(tmp_path):
     stats = run_backtest(df, starting_balance=294.0, log_file=log_path)
     assert stats["total_trades"] == 1
     assert stats["winning_trades"] == 1
-    # Gross = 105.0 - 103.0 = 2.00; costs = 0.01 -> Net = 1.99
+    # Gross = 102.5 - 100.5 = 2.00; costs = 0.01 -> Net = 1.99
     assert np.isclose(stats["total_net_pnl"], 1.99)
 
 
