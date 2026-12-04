@@ -1,5 +1,4 @@
-
-name: Test Tradier Connection
+name: Test Tradier Connection and Backtest
 
 on:
   workflow_dispatch:
@@ -8,32 +7,42 @@ permissions:
   contents: read
 
 jobs:
-  test:
+  test-and-backtest:
     runs-on: ubuntu-latest
 
+    env:
+      TRADIER_TOKEN: ${{ secrets.TRADIER_TOKEN }}
+      PAPER_MODE: "true"
+      LIVE_TRADING_ENABLED: "false"
+
     steps:
-      - name: Get repository
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python
+      - name: Set up Python 3.12
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: "pip"
 
       - name: Install dependencies
-        run: pip install requests pandas
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
 
-      - name: Test Tradier quote
-        env:
-          TRADIER_TOKEN: ${{ secrets.TRADIER_TOKEN }}
+      - name: Run offline unit and safety tests
+        run: pytest -v
+
+      - name: Verify Tradier market-data connection
         run: python tradier_client.py
 
-      - name: Test one-minute candles
-        env:
-          TRADIER_TOKEN: ${{ secrets.TRADIER_TOKEN }}
-        run: python market_data.py
-
-      - name: Run paper strategy
-        env:
-          TRADIER_TOKEN: ${{ secrets.TRADIER_TOKEN }}
+      - name: Run multi-session historical backtest
         run: python paper_trader.py
+
+      - name: Upload backtest logs and cache
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backtest-results
+          path: data/
+          if-no-files-found: ignore
