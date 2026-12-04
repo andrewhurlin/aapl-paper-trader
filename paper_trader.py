@@ -117,5 +117,5 @@ if __name__ == "__main__":
     run_paper_trader(
         start="2026-12-03 09:30",
         end="2026-12-03 16:00",
-        threshold=1.0  # Temporary placeholder; not the calibrated q85.
+        threshold=0.89533584 # Temporary placeholder; not the calibrated q85.
   )
