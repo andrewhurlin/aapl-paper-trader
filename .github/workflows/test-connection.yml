@@ -20,10 +20,15 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install requests
-        run: pip install requests
+      - name: Install dependencies
+        run: pip install requests pandas
 
-      - name: Test Tradier connection
+      - name: Test Tradier quote
         env:
           TRADIER_TOKEN: ${{ secrets.TRADIER_TOKEN }}
         run: python tradier_client.py
+
+      - name: Test one-minute candles
+        env:
+          TRADIER_TOKEN: ${{ secrets.TRADIER_TOKEN }}
+        run: python market_data.py
