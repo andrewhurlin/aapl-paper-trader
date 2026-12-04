@@ -1,9 +1,10 @@
 import argparse
-from datetime import date, datetime, timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, Optional
 from zoneinfo import ZoneInfo
 
+import numpy as np
 import pandas as pd
 
 import config
@@ -27,6 +28,9 @@ def run_backtest(
     shares: int = config.SHARES_PER_TRADE,
     threshold: float = config.SIGNAL_THRESHOLD,
     slippage_per_share: float = config.DEFAULT_SLIPPAGE_PER_SHARE,
+    use_vwap_filter: bool = True,
+    atr_stop_mult: float = 1.5,
+    use_ema_exit: bool = True,
     log_file: str | Path = config.BACKTEST_LOG_FILE,
 ) -> Dict[str, Any]:
     """Run a causal multi-session historical backtest on 1-minute OHLCV bars."""
@@ -82,7 +86,11 @@ def run_backtest(
             ):
                 continue
 
-            eval_res = evaluate_signal(day.iloc[: i + 1], threshold=threshold)
+            eval_res = evaluate_signal(
+                day.iloc[: i + 1],
+                threshold=threshold,
+                use_vwap_filter=use_vwap_filter,
+            )
             signal = eval_res["signal"]
             if signal is None:
                 continue
@@ -94,6 +102,11 @@ def run_backtest(
                 else raw_open - slippage_per_share
             )
 
+            entry_atr = float(eval_res["atr20"])
+            stop_price: Optional[float] = None
+            if atr_stop_mult > 0 and np.isfinite(entry_atr) and entry_atr > 0:
+                stop_price = round(fill_entry - (atr_stop_mult * entry_atr), 4)
+
             risk.mark_pending_entry()
             risk.record_entry()
             entry_idx = i + 1
@@ -103,8 +116,9 @@ def run_backtest(
                 "signal_time": current_bar["time"],
                 "entry_time": next_bar["time"],
                 "entry_price": round(fill_entry, 4),
+                "stop_price": stop_price,
                 "ema7": round(eval_res["ema7"], 6),
-                "atr20": round(eval_res["atr20"], 6),
+                "atr20": round(entry_atr, 6),
                 "ema_dist": round(eval_res["ema_dist"], 6),
                 "streak": eval_res["streak"],
             }
@@ -113,21 +127,45 @@ def run_backtest(
         if position is None or entry_idx is None:
             continue
 
-        # Hold across continuous 1-minute candles until session end or a data gap
+        # Manage exit bar-by-bar: ATR stop-loss, EMA(7) momentum loss, data gap, or EOD close
         exit_idx = entry_idx
         exit_reason = "EOD_CLOSE"
-        for j in range(entry_idx + 1, len(day)):
-            if elapsed_prev.iloc[j] != config.EXPECTED_BAR_SECONDS:
+        raw_exit = float(day.iloc[entry_idx]["close"])
+        stop_price = position["stop_price"]
+
+        for j in range(entry_idx, len(day)):
+            if j > entry_idx and elapsed_prev.iloc[j] != config.EXPECTED_BAR_SECONDS:
+                exit_idx = j - 1
                 exit_reason = "DATA_GAP_EXIT"
+                raw_exit = float(day.iloc[exit_idx]["close"])
                 break
+
+            bar_j = day.iloc[j]
+            bar_open = float(bar_j["open"])
+            bar_low = float(bar_j["low"])
+            bar_close = float(bar_j["close"])
+            bar_ema7 = float(bar_j["ema7"])
+
+            if stop_price is not None and bar_low <= stop_price:
+                exit_idx = j
+                exit_reason = "ATR_STOP"
+                raw_exit = min(bar_open, stop_price)
+                break
+
+            if use_ema_exit and np.isfinite(bar_ema7) and bar_close < bar_ema7:
+                exit_idx = j
+                exit_reason = "EMA7_EXIT"
+                raw_exit = bar_close
+                break
+
             exit_idx = j
+            raw_exit = bar_close
 
         exit_bar = day.iloc[exit_idx]
-        raw_close = float(exit_bar["close"])
         fill_exit = (
-            raw_close - slippage_per_share
+            raw_exit - slippage_per_share
             if position["side"] == "LONG"
-            else raw_close + slippage_per_share
+            else raw_exit + slippage_per_share
         )
 
         if position["side"] == "LONG":
@@ -197,6 +235,22 @@ if __name__ == "__main__":
         default=config.DEFAULT_SLIPPAGE_PER_SHARE,
         help="Slippage per share per side ($)",
     )
+    parser.add_argument(
+        "--atr-stop",
+        type=float,
+        default=1.5,
+        help="ATR stop-loss multiplier (0 to disable)",
+    )
+    parser.add_argument(
+        "--no-vwap",
+        action="store_true",
+        help="Disable intraday VWAP trend filter",
+    )
+    parser.add_argument(
+        "--no-ema-exit",
+        action="store_true",
+        help="Disable EMA(7) momentum exit",
+    )
     args = parser.parse_args()
 
     client = TradierClient()
@@ -210,5 +264,8 @@ if __name__ == "__main__":
     summary = run_backtest(
         bars=historical_bars,
         slippage_per_share=args.slippage,
+        use_vwap_filter=not args.no_vwap,
+        atr_stop_mult=args.atr_stop,
+        use_ema_exit=not args.no_ema_exit,
     )
     print(format_performance_report(summary))
