@@ -408,7 +408,7 @@ def run_5m_pullback_backtest(
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Run multi-session AAPL strategy backtest.")
     default_end = datetime.now(NY_TZ).date() - timedelta(days=1)
-    default_start = default_end - timedelta(days=61)
+    default_start = default_end - timedelta(days=28)
 
     parser.add_argument("--start", default=default_start.isoformat(), help="Start date (YYYY-MM-DD)")
     parser.add_argument("--end", default=default_end.isoformat(), help="End date (YYYY-MM-DD)")
