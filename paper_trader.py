@@ -1,144 +1,214 @@
+import argparse
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from typing import Any, Dict, Optional
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
-from config import SYMBOL, SHARES_PER_TRADE, STARTING_BALANCE
-from market_data import get_one_minute_bars
-from strategy import calculate_indicators, get_signal
+import config
+from market_data import fetch_multi_session_bars
 from risk_manager import RiskManager
-from trade_logger import log_trade
+from strategy import calculate_indicators, evaluate_signal
+from trade_logger import (
+    calculate_performance_stats,
+    format_performance_report,
+    log_trade,
+    reset_log,
+)
+from tradier_client import TradierClient
+
+NY_TZ = ZoneInfo(config.SESSION_TIMEZONE)
 
 
-def run_paper_trader(start, end, threshold):
-    print("Starting PAPER simulation...")
-    print(f"Symbol: {SYMBOL}")
-
-    bars = get_one_minute_bars(SYMBOL, start, end)
+def run_backtest(
+    bars: pd.DataFrame,
+    starting_balance: float = config.STARTING_BALANCE,
+    shares: int = config.SHARES_PER_TRADE,
+    threshold: float = config.SIGNAL_THRESHOLD,
+    slippage_per_share: float = config.DEFAULT_SLIPPAGE_PER_SHARE,
+    log_file: str | Path = config.BACKTEST_LOG_FILE,
+) -> Dict[str, Any]:
+    """Run a causal multi-session historical backtest on 1-minute OHLCV bars."""
+    reset_log(log_file)
+    risk = RiskManager(starting_balance=starting_balance)
 
     if bars.empty:
-        print("No market data returned.")
-        return
-
-    bars["time"] = pd.to_datetime(bars["time"])
-    bars["session"] = bars["time"].dt.date
-
-    balance = STARTING_BALANCE
-    total_trades = 0
-    total_pnl = 0.0
-
-    risk = RiskManager()
-
-    for session, day in bars.groupby("session"):
-        day = calculate_indicators(
-            day.reset_index(drop=True)
+        return calculate_performance_stats(
+            log_file=log_file,
+            starting_balance=starting_balance,
+            total_sessions=0,
         )
 
-        risk.reset_session()
-        position = None
+    df = bars.copy()
+    if "session" not in df.columns:
+        df["session"] = df["time"].dt.strftime("%Y-%m-%d")
 
-        for i in range(len(day) - 1):
-            current = day.iloc[i]
+    sessions = sorted(df["session"].unique())
+
+    for session_str in sessions:
+        risk.reset_session()
+        day = (
+            df[df["session"] == session_str]
+            .sort_values("time")
+            .reset_index(drop=True)
+        )
+        if len(day) < max(3, config.MIN_WARMUP_BARS + 1):
+            continue
+
+        # All columns in calculate_indicators are strictly causal (row i uses only 0..i)
+        day = calculate_indicators(day)
+        elapsed_prev = day["time"].diff().dt.total_seconds()
+
+        position: Optional[Dict[str, Any]] = None
+        entry_idx: Optional[int] = None
+
+        for i in range(config.MIN_WARMUP_BARS - 1, len(day) - 1):
+            # Require continuous 1-minute bars leading into and out of the signal candle
+            if elapsed_prev.iloc[i] != config.EXPECTED_BAR_SECONDS:
+                continue
+            if elapsed_prev.iloc[i + 1] != config.EXPECTED_BAR_SECONDS:
+                continue
+
+            current_bar = day.iloc[i]
             next_bar = day.iloc[i + 1]
 
-            elapsed = (
-                next_bar["time"] - current["time"]
-            ).total_seconds()
-
-            if elapsed != 60:
-                continue
-
-            signal = get_signal(
-                day.iloc[:i + 1],
-                threshold
-            )
-
-            if signal is None:
-                continue
-
-            if position is not None:
-                break
-
             if not risk.can_enter(
-                current["time"].time(),
-                SHARES_PER_TRADE
+                current_time=current_bar["time"],
+                shares=shares,
+                price=float(next_bar["open"]),
+                side="LONG",
+                available_balance=risk.current_balance,
             ):
                 continue
 
-            position = {
-                "direction": signal,
-                "entry": float(next_bar["open"]),
-                "shares": SHARES_PER_TRADE,
-                "entry_index": i + 1
-            }
+            eval_res = evaluate_signal(day.iloc[: i + 1], threshold=threshold)
+            signal = eval_res["signal"]
+            if signal is None:
+                continue
 
-            risk.record_entry()
-
-            print(
-                f"{session} | {signal} | "
-                f"Entry: ${position['entry']:.2f}"
+            raw_open = float(next_bar["open"])
+            fill_entry = (
+                raw_open + slippage_per_share
+                if signal == "LONG"
+                else raw_open - slippage_per_share
             )
 
+            risk.mark_pending_entry()
+            risk.record_entry()
+            entry_idx = i + 1
+            position = {
+                "side": signal,
+                "shares": shares,
+                "signal_time": current_bar["time"],
+                "entry_time": next_bar["time"],
+                "entry_price": round(fill_entry, 4),
+                "ema7": round(eval_res["ema7"], 6),
+                "atr20": round(eval_res["atr20"], 6),
+                "ema_dist": round(eval_res["ema_dist"], 6),
+                "streak": eval_res["streak"],
+            }
             break
 
-        if position is None:
-            print(f"{session} | No valid signal")
+        if position is None or entry_idx is None:
             continue
 
-        entry_index = position["entry_index"]
-        exit_index = len(day) - 1
-
-        # Exit at the last continuous candle if a data gap occurs.
-        for j in range(entry_index + 1, len(day)):
-            elapsed = (
-                day.iloc[j]["time"] -
-                day.iloc[j - 1]["time"]
-            ).total_seconds()
-
-            if elapsed != 60:
-                exit_index = j - 1
+        # Hold across continuous 1-minute candles until session end or a data gap
+        exit_idx = entry_idx
+        exit_reason = "EOD_CLOSE"
+        for j in range(entry_idx + 1, len(day)):
+            if elapsed_prev.iloc[j] != config.EXPECTED_BAR_SECONDS:
+                exit_reason = "DATA_GAP_EXIT"
                 break
+            exit_idx = j
 
-        exit_price = float(day.iloc[exit_index]["close"])
-        entry_price = position["entry"]
-        shares = position["shares"]
-
-        if position["direction"] == "LONG":
-            gross_pnl = (exit_price - entry_price) * shares
-        else:
-            gross_pnl = (entry_price - exit_price) * shares
-
-        costs = 0.01 * shares
-        net_pnl = gross_pnl - costs
-
-        balance += net_pnl
-        total_pnl += net_pnl
-        total_trades += 1
-
-        log_trade({
-            "symbol": SYMBOL,
-            "direction": position["direction"],
-            "shares": shares,
-            "entry_price": entry_price,
-            "exit_price": exit_price,
-            "gross_pnl": gross_pnl,
-            "costs": costs,
-            "net_pnl": net_pnl,
-            "status": "PAPER CLOSED"
-        })
-
-        print(
-            f"Exit: ${exit_price:.2f} | "
-            f"Net P&L: ${net_pnl:.2f}"
+        exit_bar = day.iloc[exit_idx]
+        raw_close = float(exit_bar["close"])
+        fill_exit = (
+            raw_close - slippage_per_share
+            if position["side"] == "LONG"
+            else raw_close + slippage_per_share
         )
 
-    print("\nPAPER SIMULATION COMPLETE")
-    print(f"Trades: {total_trades}")
-    print(f"Total P&L: ${total_pnl:.2f}")
-    print(f"Simulated balance: ${balance:.2f}")
+        if position["side"] == "LONG":
+            gross_pnl = (fill_exit - position["entry_price"]) * shares
+        else:
+            gross_pnl = (position["entry_price"] - fill_exit) * shares
+
+        costs = config.ROUND_TRIP_COST_PER_SHARE * shares
+        total_slippage = (slippage_per_share * 2.0) * shares
+        net_pnl = gross_pnl - costs
+
+        balance_before = risk.current_balance
+        risk.mark_pending_exit()
+        risk.record_exit(net_pnl)
+        balance_after = risk.current_balance
+
+        trade_id = f"{config.SYMBOL}-{session_str.replace('-', '')}-01"
+        log_trade(
+            {
+                "trade_id": trade_id,
+                "mode": "backtest",
+                "session_date": session_str,
+                "symbol": config.SYMBOL,
+                "side": position["side"],
+                "shares": shares,
+                "signal_time": position["signal_time"].isoformat(),
+                "entry_time": position["entry_time"].isoformat(),
+                "exit_time": exit_bar["time"].isoformat(),
+                "bars_held": (exit_idx - entry_idx) + 1,
+                "exit_reason": exit_reason,
+                "entry_price": position["entry_price"],
+                "exit_price": round(fill_exit, 4),
+                "gross_pnl": round(gross_pnl, 4),
+                "costs": round(costs, 4),
+                "slippage": round(total_slippage, 4),
+                "net_pnl": round(net_pnl, 4),
+                "balance_before": round(balance_before, 2),
+                "balance_after": round(balance_after, 2),
+                "drawdown_pct": round(risk.current_drawdown_pct() * 100.0, 2),
+                "ema7": position["ema7"],
+                "atr20": position["atr20"],
+                "ema_dist": position["ema_dist"],
+                "streak": position["streak"],
+                "threshold": threshold,
+                "order_id": "SIM",
+            },
+            log_file=log_file,
+        )
+
+    return calculate_performance_stats(
+        log_file=log_file,
+        starting_balance=starting_balance,
+        total_sessions=len(sessions),
+    )
 
 
 if __name__ == "__main__":
-    run_paper_trader(
-        start="2026-12-03 09:30",
-        end="2026-12-03 16:00",
-        threshold=0.89533584
+    parser = argparse.ArgumentParser(description="Run multi-session AAPL strategy backtest.")
+    default_end = datetime.now(NY_TZ).date() - timedelta(days=1)
+    default_start = default_end - timedelta(days=21)
+
+    parser.add_argument("--start", default=default_start.isoformat(), help="Start date (YYYY-MM-DD)")
+    parser.add_argument("--end", default=default_end.isoformat(), help="End date (YYYY-MM-DD)")
+    parser.add_argument(
+        "--slippage",
+        type=float,
+        default=config.DEFAULT_SLIPPAGE_PER_SHARE,
+        help="Slippage per share per side ($)",
     )
+    args = parser.parse_args()
+
+    client = TradierClient()
+    historical_bars = fetch_multi_session_bars(
+        start_date=args.start,
+        end_date=args.end,
+        symbol=config.SYMBOL,
+        client=client,
+        use_cache=True,
+    )
+    summary = run_backtest(
+        bars=historical_bars,
+        slippage_per_share=args.slippage,
+    )
+    print(format_performance_report(summary))
