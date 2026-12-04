@@ -2,7 +2,7 @@
 import os
 import requests
 
-BASE_URL = "https://sandbox.tradier.com/v1"
+BASE_URL = "https://api.tradier.com/v1"
 
 class TradierClient:
     def __init__(self):
