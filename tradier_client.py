@@ -1,3 +1,4 @@
+import os
 import time
 from typing import Any, Dict, List, Optional
 
@@ -19,17 +20,30 @@ class TradierClient:
         default_paper = getattr(config, "PAPER_MODE", True)
         self.use_sandbox = default_paper if use_sandbox is None else bool(use_sandbox)
 
+        sandbox_tok = (
+            getattr(config, "TRADIER_SANDBOX_TOKEN", "")
+            or os.getenv("TRADIER_SANDBOX_TOKEN", "")
+        )
+        live_tok = (
+            getattr(config, "TRADIER_TOKEN", "")
+            or os.getenv("TRADIER_TOKEN", "")
+        )
+
         if self.use_sandbox:
-            self.token = (
-                token
-                or getattr(config, "TRADIER_SANDBOX_TOKEN", "")
-                or getattr(config, "TRADIER_TOKEN", "")
+            self.token = token or sandbox_tok or live_tok
+            self.account_id = (
+                account_id
+                or getattr(config, "TRADIER_SANDBOX_ACCOUNT_ID", "")
+                or os.getenv("TRADIER_SANDBOX_ACCOUNT_ID", "")
             )
-            self.account_id = account_id or getattr(config, "TRADIER_SANDBOX_ACCOUNT_ID", "")
             self.base_url = getattr(config, "SANDBOX_BASE_URL", "https://sandbox.tradier.com/v1")
         else:
-            self.token = token or getattr(config, "TRADIER_TOKEN", "")
-            self.account_id = account_id or getattr(config, "TRADIER_ACCOUNT_ID", "")
+            self.token = token or live_tok or sandbox_tok
+            self.account_id = (
+                account_id
+                or getattr(config, "TRADIER_ACCOUNT_ID", "")
+                or os.getenv("TRADIER_ACCOUNT_ID", "")
+            )
             self.base_url = getattr(config, "LIVE_BASE_URL", "https://api.tradier.com/v1")
 
         self.data_base_url = getattr(config, "DATA_BASE_URL", "https://api.tradier.com/v1")
@@ -85,16 +99,28 @@ class TradierClient:
             raise last_err
         return {}
 
+    def _market_data_request(
+        self,
+        path: str,
+        params: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Query market data, falling back to sandbox base_url if a sandbox token gets 401."""
+        try:
+            return self._request("GET", path, params=params, base_url=self.data_base_url)
+        except requests.HTTPError as exc:
+            status = exc.response.status_code if exc.response is not None else None
+            if status == 401 and self.base_url.rstrip("/") != self.data_base_url.rstrip("/"):
+                return self._request("GET", path, params=params, base_url=self.base_url)
+            raise
+
     def get_market_clock(self) -> Dict[str, Any]:
-        payload = self._request("GET", "/markets/clock", base_url=self.data_base_url)
+        payload = self._market_data_request("/markets/clock")
         return payload.get("clock", {})
 
     def get_market_calendar(self, month: int, year: int) -> List[Dict[str, Any]]:
-        payload = self._request(
-            "GET",
+        payload = self._market_data_request(
             "/markets/calendar",
             params={"month": month, "year": year},
-            base_url=self.data_base_url,
         )
         days = payload.get("calendar", {}).get("days", {}).get("day", [])
         if isinstance(days, dict):
@@ -119,12 +145,7 @@ class TradierClient:
         if end:
             params["end"] = end
 
-        payload = self._request(
-            "GET",
-            "/markets/timesales",
-            params=params,
-            base_url=self.data_base_url,
-        )
+        payload = self._market_data_request("/markets/timesales", params=params)
         series = payload.get("series") or {}
         bars = series.get("data", [])
         if isinstance(bars, dict):
@@ -148,12 +169,7 @@ class TradierClient:
         if end:
             params["end"] = end
 
-        payload = self._request(
-            "GET",
-            "/markets/history",
-            params=params,
-            base_url=self.data_base_url,
-        )
+        payload = self._market_data_request("/markets/history", params=params)
         history = payload.get("history") or {}
         days = history.get("day", [])
         if isinstance(days, dict):
@@ -163,11 +179,9 @@ class TradierClient:
     def get_quotes(self, symbols: Optional[str | List[str]] = None) -> List[Dict[str, Any]]:
         target = symbols if symbols is not None else getattr(config, "SYMBOL", "AAPL")
         sym_str = ",".join(target) if isinstance(target, list) else target
-        payload = self._request(
-            "GET",
+        payload = self._market_data_request(
             "/markets/quotes",
             params={"symbols": sym_str, "greeks": "false"},
-            base_url=self.data_base_url,
         )
         quotes = payload.get("quotes") or {}
         items = quotes.get("quote", [])
@@ -250,9 +264,10 @@ class TradierClient:
 
 
 if __name__ == "__main__":
-    client = TradierClient(use_sandbox=False)
+    client = TradierClient()
     clock = client.get_market_clock()
     sym = getattr(config, "SYMBOL", "AAPL")
     quotes = client.get_quotes(sym)
     last_px = quotes[0].get("last") if quotes else "N/A"
     print(f"Tradier OK | Market={clock.get('state')} | {sym} last={last_px}")
+
