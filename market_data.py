@@ -1,195 +1,213 @@
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
 import pandas as pd
+import requests
 
 import config
 from tradier_client import TradierClient
 
 NY_TZ = ZoneInfo(config.SESSION_TIMEZONE)
+BAR_COLUMNS = ["time", "open", "high", "low", "close", "volume"]
+DAILY_COLUMNS = ["date", "time", "open", "high", "low", "close", "volume"]
 
 
-def _normalize_bars(raw_bars: List[dict]) -> pd.DataFrame:
-    """Convert raw Tradier timesales records into a validated, ET-localized DataFrame."""
-    columns = ["time", "open", "high", "low", "close", "volume"]
+def _cache_dir() -> Path:
+    path = Path(getattr(config, "CACHE_DIR", "data/cache"))
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def bars_to_dataframe(raw_bars: List[Dict[str, Any]]) -> pd.DataFrame:
+    """Convert raw Tradier timesales dicts into a clean, sorted, timezone-aware DataFrame."""
     if not raw_bars:
-        return pd.DataFrame(columns=columns)
+        return pd.DataFrame(columns=BAR_COLUMNS)
 
     df = pd.DataFrame(raw_bars)
-    required = ["time", "open", "high", "low", "close"]
-    if not all(col in df.columns for col in required):
-        return pd.DataFrame(columns=columns)
+    ts_col = "time" if "time" in df.columns else "timestamp"
+    if ts_col not in df.columns:
+        return pd.DataFrame(columns=BAR_COLUMNS)
 
-    if "volume" not in df.columns:
-        df["volume"] = 0
-
-    df = df[columns].copy()
-    ts = pd.to_datetime(df["time"], errors="coerce")
-    if ts.dt.tz is None:
-        ts = ts.dt.tz_localize(NY_TZ, ambiguous="NaT", nonexistent="NaT")
+    parsed_time = pd.to_datetime(df[ts_col], errors="coerce")
+    if parsed_time.dt.tz is None:
+        parsed_time = parsed_time.dt.tz_localize(NY_TZ)
     else:
-        ts = ts.dt.tz_convert(NY_TZ)
-    df["time"] = ts
+        parsed_time = parsed_time.dt.tz_convert(NY_TZ)
 
-    for col in ["open", "high", "low", "close", "volume"]:
-        df[col] = pd.to_numeric(df[col], errors="coerce")
-
-    df = df.dropna(subset=["time", "open", "high", "low", "close"])
-
-    # Enforce valid positive OHLC relationships
-    valid_ohlc = (
-        (df["open"] > 0)
-        & (df["high"] > 0)
-        & (df["low"] > 0)
-        & (df["close"] > 0)
-        & (df["high"] >= df["low"])
-        & (df["high"] >= df["open"])
-        & (df["high"] >= df["close"])
-        & (df["low"] <= df["open"])
-        & (df["low"] <= df["close"])
+    out = pd.DataFrame(
+        {
+            "time": parsed_time,
+            "open": pd.to_numeric(df.get("open"), errors="coerce"),
+            "high": pd.to_numeric(df.get("high"), errors="coerce"),
+            "low": pd.to_numeric(df.get("low"), errors="coerce"),
+            "close": pd.to_numeric(df.get("close"), errors="coerce"),
+            "volume": pd.to_numeric(df.get("volume", 0), errors="coerce").fillna(0.0),
+        }
     )
-    df = df[valid_ohlc]
-
-    # Restrict strictly to regular session bars (09:30 <= bar < 16:00 ET)
-    bar_times = df["time"].dt.time
-    df = df[(bar_times >= config.SESSION_START) & (bar_times < config.SESSION_END)]
-
-    df = (
-        df.sort_values("time")
-        .drop_duplicates(subset=["time"], keep="last")
+    out = (
+        out.dropna(subset=["time", "open", "high", "low", "close"])
+        .drop_duplicates(subset=["time"])
+        .sort_values("time")
         .reset_index(drop=True)
     )
-    return df
-
-
-def validate_session_continuity(df: pd.DataFrame) -> Tuple[bool, int]:
-    """Return (is_fully_continuous, number_of_minute_gaps) for a single session."""
-    if len(df) < 2:
-        return True, 0
-    diffs = df["time"].diff().dt.total_seconds().iloc[1:]
-    gaps = int((diffs != config.EXPECTED_BAR_SECONDS).sum())
-    return gaps == 0, gaps
-
-
-def fetch_intraday_bars(
-    symbol: str = config.SYMBOL,
-    start: Optional[str] = None,
-    end: Optional[str] = None,
-    client: Optional[TradierClient] = None,
-) -> pd.DataFrame:
-    """Fetch and normalize 1-minute bars for an explicit start/end window."""
-    api = client or TradierClient()
-    raw = api.get_timesales(
-        symbol=symbol,
-        interval=config.BAR_INTERVAL,
-        start=start,
-        end=end,
-        session_filter="open",
-    )
-    return _normalize_bars(raw)
-
-
-def _cache_path(symbol: str, session_day: date) -> Path:
-    return config.CACHE_DIR / f"{symbol}_{session_day.isoformat()}.csv"
+    return out
 
 
 def fetch_session_bars(
-    session_day: date | str,
+    session_date: str | date,
     symbol: str = config.SYMBOL,
     client: Optional[TradierClient] = None,
     use_cache: bool = True,
 ) -> pd.DataFrame:
-    """Fetch a single trading session's 1-minute bars, caching completed days locally."""
-    if isinstance(session_day, str):
-        session_day = date.fromisoformat(session_day)
+    """Fetch regular-session 1-minute bars for a single trading date (YYYY-MM-DD)."""
+    day_str = (
+        session_date.isoformat()
+        if isinstance(session_date, date)
+        else str(session_date)
+    )
+    cache_file = _cache_dir() / f"{symbol}_{day_str}_1m.csv"
 
-    today_ny = datetime.now(NY_TZ).date()
-    is_historical = session_day < today_ny
-    cache_file = _cache_path(symbol, session_day)
-
-    if use_cache and is_historical and cache_file.exists() and cache_file.stat().st_size > 0:
+    if use_cache and cache_file.exists():
         cached = pd.read_csv(cache_file)
-        return _normalize_bars(cached.to_dict(orient="records"))
+        if not cached.empty:
+            cached["time"] = pd.to_datetime(cached["time"], utc=True).dt.tz_convert(NY_TZ)
+            return cached[BAR_COLUMNS]
 
-    start_str = f"{session_day.isoformat()} 09:30"
-    end_str = f"{session_day.isoformat()} 16:00"
-    df = fetch_intraday_bars(symbol=symbol, start=start_str, end=end_str, client=client)
+    api = client or TradierClient()
+    start_ts = f"{day_str} {config.MARKET_OPEN.strftime('%H:%M')}"
+    end_ts = f"{day_str} {config.MARKET_CLOSE.strftime('%H:%M')}"
+    raw = api.get_timesales(
+        symbol=symbol,
+        interval=config.BAR_INTERVAL,
+        start=start_ts,
+        end=end_ts,
+        session_filter="open",
+    )
+    df = bars_to_dataframe(raw)
 
-    if use_cache and is_historical and not df.empty:
-        config.CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        to_save = df.copy()
-        to_save["time"] = to_save["time"].dt.strftime("%Y-%m-%d %H:%M:%S%z")
-        to_save.to_csv(cache_file, index=False)
+    if not df.empty:
+        open_t = config.MARKET_OPEN
+        close_t = config.MARKET_CLOSE
+        t_only = df["time"].dt.time
+        df = df[(t_only >= open_t) & (t_only <= close_t)].reset_index(drop=True)
+        if use_cache and not df.empty:
+            df.to_csv(cache_file, index=False)
 
     return df
 
 
-def get_open_trading_days(
-    start_date: date | str,
-    end_date: date | str,
-    client: Optional[TradierClient] = None,
-) -> List[date]:
-    """Query Tradier's market calendar to return valid NYSE open trading dates."""
-    if isinstance(start_date, str):
-        start_date = date.fromisoformat(start_date)
-    if isinstance(end_date, str):
-        end_date = date.fromisoformat(end_date)
-
-    api = client or TradierClient()
-    open_days: List[date] = []
-
-    cursor = date(start_date.year, start_date.month, 1)
-    while cursor <= end_date:
-        calendar_days = api.get_market_calendar(month=cursor.month, year=cursor.year)
-        for item in calendar_days:
-            if item.get("status") == "open":
-                day_val = date.fromisoformat(item["date"])
-                if start_date <= day_val <= end_date:
-                    open_days.append(day_val)
-
-        if cursor.month == 12:
-            cursor = date(cursor.year + 1, 1, 1)
-        else:
-            cursor = date(cursor.year, cursor.month + 1, 1)
-
-    return sorted(open_days)
-
-
 def fetch_multi_session_bars(
-    start_date: date | str,
-    end_date: date | str,
+    start_date: str | date,
+    end_date: str | date,
     symbol: str = config.SYMBOL,
     client: Optional[TradierClient] = None,
     use_cache: bool = True,
 ) -> pd.DataFrame:
-    """Fetch 1-minute bars across all open trading sessions in a date range."""
-    api = client or TradierClient()
-    trading_days = get_open_trading_days(start_date, end_date, client=api)
+    """Fetch and concatenate regular-session 1-minute bars across a date range."""
+    start_d = (
+        start_date
+        if isinstance(start_date, date)
+        else date.fromisoformat(str(start_date))
+    )
+    end_d = (
+        end_date
+        if isinstance(end_date, date)
+        else date.fromisoformat(str(end_date))
+    )
 
+    api = client or TradierClient()
     frames: List[pd.DataFrame] = []
-    for day_val in trading_days:
-        df_day = fetch_session_bars(
-            session_day=day_val,
-            symbol=symbol,
-            client=api,
-            use_cache=use_cache,
-        )
-        if not df_day.empty:
-            df_day = df_day.copy()
-            df_day["session"] = day_val.isoformat()
-            frames.append(df_day)
+    current = start_d
+
+    while current <= end_d:
+        if current.weekday() < 5:
+            try:
+                day_df = fetch_session_bars(
+                    session_date=current,
+                    symbol=symbol,
+                    client=api,
+                    use_cache=use_cache,
+                )
+            except requests.HTTPError:
+                day_df = pd.DataFrame(columns=BAR_COLUMNS)
+
+            if not day_df.empty:
+                day_df = day_df.copy()
+                day_df["session"] = current.isoformat()
+                frames.append(day_df)
+        current += timedelta(days=1)
 
     if not frames:
-        return pd.DataFrame(columns=["time", "open", "high", "low", "close", "volume", "session"])
+        return pd.DataFrame(columns=BAR_COLUMNS + ["session"])
 
     return pd.concat(frames, ignore_index=True)
 
 
-if __name__ == "__main__":
-    api_client = TradierClient()
-    end_dt = datetime.now(NY_TZ).date() - timedelta(days=1)
-    start_dt = end_dt - timedelta(days=7)
-    bars = fetch_multi_session_bars(start_dt, end_dt, client=api_client)
-    print(f"Fetched {len(bars)} bars across {bars['session'].nunique() if not bars.empty else 0} sessions.")
+def fetch_daily_bars(
+    start_date: str | date,
+    end_date: str | date,
+    symbol: str = config.SYMBOL,
+    client: Optional[TradierClient] = None,
+    use_cache: bool = True,
+) -> pd.DataFrame:
+    """Fetch historical daily OHLCV bars across multi-year date ranges."""
+    start_str = (
+        start_date.isoformat()
+        if isinstance(start_date, date)
+        else str(start_date)
+    )
+    end_str = (
+        end_date.isoformat()
+        if isinstance(end_date, date)
+        else str(end_date)
+    )
+    cache_file = _cache_dir() / f"{symbol}_daily_{start_str}_{end_str}.csv"
+
+    if use_cache and cache_file.exists():
+        cached = pd.read_csv(cache_file)
+        if not cached.empty:
+            cached["date"] = cached["date"].astype(str)
+            cached["time"] = pd.to_datetime(cached["time"], utc=True).dt.tz_convert(NY_TZ)
+            return cached[DAILY_COLUMNS]
+
+    api = client or TradierClient()
+    raw_days = api.get_history(
+        symbol=symbol,
+        interval="daily",
+        start=start_str,
+        end=end_str,
+    )
+    if not raw_days:
+        return pd.DataFrame(columns=DAILY_COLUMNS)
+
+    df = pd.DataFrame(raw_days)
+    if "date" not in df.columns:
+        return pd.DataFrame(columns=DAILY_COLUMNS)
+
+    parsed_dates = pd.to_datetime(df["date"], errors="coerce")
+    close_times = (parsed_dates + pd.Timedelta(hours=16)).dt.tz_localize(NY_TZ)
+
+    out = pd.DataFrame(
+        {
+            "date": parsed_dates.dt.strftime("%Y-%m-%d"),
+            "time": close_times,
+            "open": pd.to_numeric(df.get("open"), errors="coerce"),
+            "high": pd.to_numeric(df.get("high"), errors="coerce"),
+            "low": pd.to_numeric(df.get("low"), errors="coerce"),
+            "close": pd.to_numeric(df.get("close"), errors="coerce"),
+            "volume": pd.to_numeric(df.get("volume", 0), errors="coerce").fillna(0.0),
+        }
+    )
+    out = (
+        out.dropna(subset=["date", "time", "open", "high", "low", "close"])
+        .drop_duplicates(subset=["date"])
+        .sort_values("date")
+        .reset_index(drop=True)
+    )
+
+    if use_cache and not out.empty:
+        out.to_csv(cache_file, index=False)
+
+    return out
