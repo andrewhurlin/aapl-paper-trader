@@ -14,19 +14,31 @@ class TradierClient:
         token: Optional[str] = None,
         account_id: Optional[str] = None,
         use_sandbox: Optional[bool] = None,
-        timeout: int = config.REQUEST_TIMEOUT,
+        timeout: Optional[int] = None,
     ) -> None:
-        self.use_sandbox = config.PAPER_MODE if use_sandbox is None else bool(use_sandbox)
-        if self.use_sandbox:
-            self.token = token or config.TRADIER_SANDBOX_TOKEN or config.TRADIER_TOKEN
-            self.account_id = account_id or config.TRADIER_SANDBOX_ACCOUNT_ID
-            self.base_url = config.SANDBOX_BASE_URL
-        else:
-            self.token = token or config.TRADIER_TOKEN
-            self.account_id = account_id or config.TRADIER_ACCOUNT_ID
-            self.base_url = config.LIVE_BASE_URL
+        default_paper = getattr(config, "PAPER_MODE", True)
+        self.use_sandbox = default_paper if use_sandbox is None else bool(use_sandbox)
 
-        self.timeout = timeout
+        if self.use_sandbox:
+            self.token = (
+                token
+                or getattr(config, "TRADIER_SANDBOX_TOKEN", "")
+                or getattr(config, "TRADIER_TOKEN", "")
+            )
+            self.account_id = account_id or getattr(config, "TRADIER_SANDBOX_ACCOUNT_ID", "")
+            self.base_url = getattr(config, "SANDBOX_BASE_URL", "https://sandbox.tradier.com/v1")
+        else:
+            self.token = token or getattr(config, "TRADIER_TOKEN", "")
+            self.account_id = account_id or getattr(config, "TRADIER_ACCOUNT_ID", "")
+            self.base_url = getattr(config, "LIVE_BASE_URL", "https://api.tradier.com/v1")
+
+        self.data_base_url = getattr(config, "DATA_BASE_URL", "https://api.tradier.com/v1")
+        self.timeout = int(
+            timeout if timeout is not None else getattr(config, "REQUEST_TIMEOUT", 15)
+        )
+        self.max_retries = int(getattr(config, "MAX_RETRIES", 2))
+        self.retry_backoff = float(getattr(config, "RETRY_BACKOFF_SECONDS", 1.0))
+
         self.session = requests.Session()
         self.session.headers.update(
             {
@@ -47,7 +59,7 @@ class TradierClient:
         url = f"{target_base}/{path.lstrip('/')}"
         last_err: Optional[Exception] = None
 
-        for attempt in range(config.MAX_RETRIES + 1):
+        for attempt in range(self.max_retries + 1):
             try:
                 resp = self.session.request(
                     method=method.upper(),
@@ -57,15 +69,15 @@ class TradierClient:
                     timeout=self.timeout,
                 )
                 if resp.status_code == 429 or 500 <= resp.status_code < 600:
-                    if attempt < config.MAX_RETRIES:
-                        time.sleep(config.RETRY_BACKOFF_SECONDS * (2**attempt))
+                    if attempt < self.max_retries:
+                        time.sleep(self.retry_backoff * (2**attempt))
                         continue
                 resp.raise_for_status()
                 return resp.json() if resp.content else {}
             except requests.RequestException as exc:
                 last_err = exc
-                if attempt < config.MAX_RETRIES:
-                    time.sleep(config.RETRY_BACKOFF_SECONDS * (2**attempt))
+                if attempt < self.max_retries:
+                    time.sleep(self.retry_backoff * (2**attempt))
                     continue
                 raise
 
@@ -74,7 +86,7 @@ class TradierClient:
         return {}
 
     def get_market_clock(self) -> Dict[str, Any]:
-        payload = self._request("GET", "/markets/clock", base_url=config.DATA_BASE_URL)
+        payload = self._request("GET", "/markets/clock", base_url=self.data_base_url)
         return payload.get("clock", {})
 
     def get_market_calendar(self, month: int, year: int) -> List[Dict[str, Any]]:
@@ -82,7 +94,7 @@ class TradierClient:
             "GET",
             "/markets/calendar",
             params={"month": month, "year": year},
-            base_url=config.DATA_BASE_URL,
+            base_url=self.data_base_url,
         )
         days = payload.get("calendar", {}).get("days", {}).get("day", [])
         if isinstance(days, dict):
@@ -91,15 +103,15 @@ class TradierClient:
 
     def get_timesales(
         self,
-        symbol: str = config.SYMBOL,
-        interval: str = config.BAR_INTERVAL,
+        symbol: Optional[str] = None,
+        interval: Optional[str] = None,
         start: Optional[str] = None,
         end: Optional[str] = None,
         session_filter: str = "open",
     ) -> List[Dict[str, Any]]:
         params: Dict[str, Any] = {
-            "symbol": symbol,
-            "interval": interval,
+            "symbol": symbol or getattr(config, "SYMBOL", "AAPL"),
+            "interval": interval or getattr(config, "BAR_INTERVAL", "1min"),
             "session_filter": session_filter,
         }
         if start:
@@ -111,7 +123,7 @@ class TradierClient:
             "GET",
             "/markets/timesales",
             params=params,
-            base_url=config.DATA_BASE_URL,
+            base_url=self.data_base_url,
         )
         series = payload.get("series") or {}
         bars = series.get("data", [])
@@ -121,14 +133,14 @@ class TradierClient:
 
     def get_history(
         self,
-        symbol: str = config.SYMBOL,
+        symbol: Optional[str] = None,
         interval: str = "daily",
         start: Optional[str] = None,
         end: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """Fetch historical daily/weekly/monthly OHLCV bars from /markets/history."""
         params: Dict[str, Any] = {
-            "symbol": symbol,
+            "symbol": symbol or getattr(config, "SYMBOL", "AAPL"),
             "interval": interval,
         }
         if start:
@@ -140,7 +152,7 @@ class TradierClient:
             "GET",
             "/markets/history",
             params=params,
-            base_url=config.DATA_BASE_URL,
+            base_url=self.data_base_url,
         )
         history = payload.get("history") or {}
         days = history.get("day", [])
@@ -148,13 +160,14 @@ class TradierClient:
             return [days]
         return days or []
 
-    def get_quotes(self, symbols: str | List[str] = config.SYMBOL) -> List[Dict[str, Any]]:
-        sym_str = ",".join(symbols) if isinstance(symbols, list) else symbols
+    def get_quotes(self, symbols: Optional[str | List[str]] = None) -> List[Dict[str, Any]]:
+        target = symbols if symbols is not None else getattr(config, "SYMBOL", "AAPL")
+        sym_str = ",".join(target) if isinstance(target, list) else target
         payload = self._request(
             "GET",
             "/markets/quotes",
             params={"symbols": sym_str, "greeks": "false"},
-            base_url=config.DATA_BASE_URL,
+            base_url=self.data_base_url,
         )
         quotes = payload.get("quotes") or {}
         items = quotes.get("quote", [])
@@ -212,7 +225,7 @@ class TradierClient:
         price: Optional[float] = None,
         tag: Optional[str] = None,
     ) -> Dict[str, Any]:
-        if not self.use_sandbox and not config.LIVE_TRADING_ENABLED:
+        if not self.use_sandbox and not getattr(config, "LIVE_TRADING_ENABLED", False):
             raise RuntimeError(
                 "Blocked: live order execution is locked (LIVE_TRADING_ENABLED=False)."
             )
@@ -239,6 +252,7 @@ class TradierClient:
 if __name__ == "__main__":
     client = TradierClient(use_sandbox=False)
     clock = client.get_market_clock()
-    quotes = client.get_quotes(config.SYMBOL)
+    sym = getattr(config, "SYMBOL", "AAPL")
+    quotes = client.get_quotes(sym)
     last_px = quotes[0].get("last") if quotes else "N/A"
-    print(f"Tradier OK | Market={clock.get('state')} | {config.SYMBOL} last={last_px}")
+    print(f"Tradier OK | Market={clock.get('state')} | {sym} last={last_px}")
