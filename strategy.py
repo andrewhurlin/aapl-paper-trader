@@ -1,4 +1,3 @@
-from datetime import time
 from typing import Any, Dict, Optional
 
 import numpy as np
@@ -6,8 +5,7 @@ import pandas as pd
 
 import config
 
-PULLBACK_WARMUP_BARS = 12  # 12 x 5-min bars = 60 min (waits until ~10:30 ET)
-PULLBACK_LAST_ENTRY = time(15, 15)
+DAILY_WARMUP_BARS = 200
 
 
 def calculate_indicators(df: pd.DataFrame) -> pd.DataFrame:
@@ -133,114 +131,86 @@ def get_signal(
     )["signal"]
 
 
-def resample_to_5min(df: pd.DataFrame) -> pd.DataFrame:
-    """Aggregate regular-session 1-minute bars into complete causal 5-minute OHLCV bars."""
-    cols = ["time", "open", "high", "low", "close", "volume"]
-    if df.empty:
-        return pd.DataFrame(columns=cols)
+def calculate_daily_rsi2_indicators(df: pd.DataFrame) -> pd.DataFrame:
+    """Compute causal Wilder RSI(2), SMA(5), SMA(200), and Wilder ATR(14) on daily bars."""
+    out = df.copy()
+    if out.empty:
+        out["rsi2"] = pd.Series(dtype=float)
+        out["sma5"] = pd.Series(dtype=float)
+        out["sma200"] = pd.Series(dtype=float)
+        out["atr14"] = pd.Series(dtype=float)
+        return out
 
-    work = df.sort_values("time").copy()
-    work["session_date"] = work["time"].dt.date
-    frames = []
+    # Wilder 2-period RSI (alpha = 1/2)
+    delta = out["close"].diff()
+    gain = delta.clip(lower=0.0)
+    loss = (-delta).clip(lower=0.0)
+    avg_gain = gain.ewm(alpha=0.5, adjust=False).mean()
+    avg_loss = loss.ewm(alpha=0.5, adjust=False).mean()
 
-    for _, group in work.groupby("session_date", sort=True):
-        g = group.set_index("time")
-        agg = g.resample("5min", label="left", closed="left").agg(
-            open=("open", "first"),
-            high=("high", "max"),
-            low=("low", "min"),
-            close=("close", "last"),
-            volume=("volume", "sum"),
-            bar_count=("close", "count"),
-        )
-        # Keep only complete 5-minute bars so partial candles never distort signals
-        agg = agg[agg["bar_count"] == 5].drop(columns=["bar_count"]).reset_index()
-        if not agg.empty:
-            frames.append(agg)
+    rs = avg_gain / avg_loss.replace(0.0, np.nan)
+    rsi2 = 100.0 - (100.0 / (1.0 + rs))
+    rsi2 = np.where(avg_loss == 0.0, np.where(avg_gain > 0.0, 100.0, 50.0), rsi2)
+    out["rsi2"] = rsi2
 
-    if not frames:
-        return pd.DataFrame(columns=cols)
-    return pd.concat(frames, ignore_index=True)
+    # Short-term exit average & long-term trend average
+    out["sma5"] = out["close"].rolling(window=5, min_periods=5).mean()
+    out["sma200"] = out["close"].rolling(window=200, min_periods=200).mean()
 
-
-def calculate_5m_pullback_indicators(df_5m: pd.DataFrame) -> pd.DataFrame:
-    """Compute causal EMA(20), Wilder ATR(14), and session VWAP on 5-minute bars."""
-    df = df_5m.copy()
-    if df.empty:
-        df["ema20"] = pd.Series(dtype=float)
-        df["atr14"] = pd.Series(dtype=float)
-        df["vwap"] = pd.Series(dtype=float)
-        return df
-
-    df["ema20"] = df["close"].ewm(span=20, adjust=False).mean()
-
-    prev_close = df["close"].shift(1)
+    # Wilder ATR(14) for protective swing stop-loss
+    prev_close = out["close"].shift(1)
     tr = pd.concat(
         [
-            df["high"] - df["low"],
-            (df["high"] - prev_close).abs(),
-            (df["low"] - prev_close).abs(),
+            out["high"] - out["low"],
+            (out["high"] - prev_close).abs(),
+            (out["low"] - prev_close).abs(),
         ],
         axis=1,
     ).max(axis=1)
-    df["atr14"] = tr.ewm(alpha=1.0 / 14.0, adjust=False).mean()
-
-    typical_price = (df["high"] + df["low"] + df["close"]) / 3.0
-    vol = pd.to_numeric(df.get("volume", 0.0), errors="coerce").fillna(0.0)
-    session_dates = df["time"].dt.date
-
-    pv = typical_price * vol
-    cum_pv = pv.groupby(session_dates).cumsum()
-    cum_vol = vol.groupby(session_dates).cumsum()
-    fallback_vwap = typical_price.groupby(session_dates).expanding().mean().reset_index(level=0, drop=True)
-    df["vwap"] = np.where(cum_vol > 0, cum_pv / cum_vol, fallback_vwap)
-    return df
+    out["atr14"] = tr.ewm(alpha=1.0 / 14.0, adjust=False).mean()
+    return out
 
 
-def evaluate_5m_pullback_signal(df_5m: pd.DataFrame) -> Dict[str, Any]:
-    """Enter LONG when price is in an uptrend above VWAP and bounces off EMA(20)/VWAP."""
-    if len(df_5m) < PULLBACK_WARMUP_BARS:
-        return {"signal": None, "ema20": np.nan, "atr14": np.nan, "vwap": np.nan}
-
-    required = {"ema20", "atr14", "vwap"}
-    enriched = df_5m if required.issubset(df_5m.columns) else calculate_5m_pullback_indicators(df_5m)
-    curr = enriched.iloc[-1]
-    prev = enriched.iloc[-2]
-
-    bar_time = curr["time"].time()
-    if bar_time > PULLBACK_LAST_ENTRY:
+def evaluate_daily_rsi2_signal(
+    df: pd.DataFrame,
+    rsi_entry_threshold: float = 10.0,
+) -> Dict[str, Any]:
+    """Evaluate the latest daily bar for a Connors-style RSI(2) uptrend pullback."""
+    if len(df) < DAILY_WARMUP_BARS:
         return {
             "signal": None,
-            "ema20": float(curr["ema20"]),
-            "atr14": float(curr["atr14"]),
-            "vwap": float(curr["vwap"]),
+            "rsi2": np.nan,
+            "sma5": np.nan,
+            "sma200": np.nan,
+            "atr14": np.nan,
         }
 
-    open_px = float(curr["open"])
-    low_px = float(curr["low"])
-    close_px = float(curr["close"])
-    prev_low = float(prev["low"])
-    prev_close = float(prev["close"])
-    ema20 = float(curr["ema20"])
-    atr14 = float(curr["atr14"])
-    vwap = float(curr["vwap"])
+    required = {"rsi2", "sma5", "sma200", "atr14"}
+    enriched = df if required.issubset(df.columns) else calculate_daily_rsi2_indicators(df)
+    last = enriched.iloc[-1]
+
+    close = float(last["close"])
+    rsi2 = float(last["rsi2"])
+    sma5 = float(last["sma5"])
+    sma200 = float(last["sma200"])
+    atr14 = float(last["atr14"])
 
     signal: Optional[str] = None
-    if np.isfinite(atr14) and atr14 > 0 and np.isfinite(vwap) and np.isfinite(ema20):
-        # 1. Uptrend regime: price and EMA(20) are holding above intraday VWAP
-        in_uptrend = close_px > vwap and ema20 >= vwap
-        # 2. Pullback: current or prior 5m bar dipped near EMA(20) or VWAP support
-        support_zone = max(ema20, vwap) + (0.25 * atr14)
-        pulled_back = min(low_px, prev_low) <= support_zone
-        # 3. Bounce confirmation: green 5m candle reclaiming EMA(20) and prior close
-        bounced = close_px > open_px and close_px > ema20 and close_px > prev_close
-
-        if in_uptrend and pulled_back and bounced:
+    if (
+        np.isfinite(rsi2)
+        and np.isfinite(sma5)
+        and np.isfinite(sma200)
+        and np.isfinite(atr14)
+        and atr14 > 0
+    ):
+        # Uptrend filter + oversold dip below SMA(5)
+        if close > sma200 and close < sma5 and rsi2 < rsi_entry_threshold:
             signal = "LONG"
 
     return {
         "signal": signal,
-        "ema20": ema20,
+        "rsi2": rsi2,
+        "sma5": sma5,
+        "sma200": sma200,
         "atr14": atr14,
-        "vwap": vwap,
     }
