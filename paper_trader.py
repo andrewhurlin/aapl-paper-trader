@@ -322,5 +322,161 @@ def run_daily_rsi2_backtest(
                 new_stop = round(bar_high - (trail_stop_atr * bar_atr14), 4)
                 if position["active_stop"] is None or new_stop > position["active_stop"]:
                     position["active_stop"] = new_stop
+        # 2. Evaluate new entry at day i close -> enter at day i+1 open
+        if position is None and np.isfinite(bar_sma200) and np.isfinite(bar_sma50) and np.isfinite(bar_atr14) and bar_atr14 > 0:
+            uptrend_ok = bar_close > bar_sma200 and bar_close > bar_sma50
+            pullback_trigger = np.isfinite(bar_rsi2) and bar_rsi2 < rsi_entry_threshold
+            momentum_trigger = np.isfinite(bar_sma5) and bar_close > bar_sma5
 
-        #
+            if uptrend_ok and (pullback_trigger or momentum_trigger):
+                next_bar = df.iloc[i + 1]
+                fill_entry = float(next_bar["open"]) + slippage_per_share
+                trade_shares = (
+                    int(shares)
+                    if shares is not None
+                    else max(1, int((risk.current_balance * allocation_pct) // fill_entry))
+                )
+
+                risk.reset_session()
+                entry_check_time = next_bar["time"].replace(hour=9, minute=35)
+                total_cost = (fill_entry + config.ROUND_TRIP_COST_PER_SHARE) * trade_shares
+                if total_cost > risk.current_balance or not risk.can_enter(
+                    current_time=entry_check_time,
+                    shares=1,
+                    price=total_cost,
+                    side="LONG",
+                    available_balance=risk.current_balance,
+                ):
+                    continue
+
+                init_stop = round(fill_entry - (trail_stop_atr * bar_atr14), 4)
+                risk.mark_pending_entry()
+                risk.record_entry()
+                entry_idx = i + 1
+                position = {
+                    "shares": trade_shares,
+                    "signal_time": bar_i["time"],
+                    "entry_time": next_bar["time"],
+                    "entry_price": round(fill_entry, 4),
+                    "peak_high": float(next_bar["high"]),
+                    "active_stop": init_stop,
+                    "sma50": round(bar_sma50, 6),
+                    "atr14": round(bar_atr14, 6),
+                    "rsi2": round(bar_rsi2, 6) if np.isfinite(bar_rsi2) else 50.0,
+                }
+
+    # Close any open position on the final available daily bar
+    if position is not None and entry_idx is not None:
+        last_idx = len(df) - 1
+        last_bar = df.iloc[last_idx]
+        trade_shares = int(position["shares"])
+        fill_exit = float(last_bar["close"]) - slippage_per_share
+        gross_pnl = (fill_exit - position["entry_price"]) * trade_shares
+        costs = config.ROUND_TRIP_COST_PER_SHARE * trade_shares
+        total_slippage = (slippage_per_share * 2.0) * trade_shares
+        net_pnl = gross_pnl - costs
+
+        balance_before = risk.current_balance
+        risk.mark_pending_exit()
+        risk.record_exit(net_pnl)
+        trade_num += 1
+
+        log_trade(
+            {
+                "trade_id": f"{config.SYMBOL}-SWING-{trade_num:03d}",
+                "mode": "backtest_daily_trend_rsi2",
+                "session_date": str(last_bar["date"]),
+                "symbol": config.SYMBOL,
+                "side": "LONG",
+                "shares": trade_shares,
+                "signal_time": position["signal_time"].isoformat(),
+                "entry_time": position["entry_time"].isoformat(),
+                "exit_time": last_bar["time"].isoformat(),
+                "bars_held": (last_idx - entry_idx) + 1,
+                "exit_reason": "END_OF_DATA",
+                "entry_price": position["entry_price"],
+                "exit_price": round(fill_exit, 4),
+                "gross_pnl": round(gross_pnl, 4),
+                "costs": round(costs, 4),
+                "slippage": round(total_slippage, 4),
+                "net_pnl": round(net_pnl, 4),
+                "balance_before": round(balance_before, 2),
+                "balance_after": round(risk.current_balance, 2),
+                "drawdown_pct": round(risk.current_drawdown_pct() * 100.0, 2),
+                "ema7": position["sma50"],
+                "atr20": position["atr14"],
+                "ema_dist": position["rsi2"],
+                "streak": 1,
+                "threshold": rsi_entry_threshold,
+                "order_id": "SIM",
+            },
+            log_file=log_file,
+        )
+
+    return calculate_performance_stats(
+        log_file=log_file,
+        starting_balance=starting_balance,
+        total_sessions=active_sessions,
+    )
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Run multi-session AAPL strategy backtest.")
+    default_end = datetime.now(NY_TZ).date() - timedelta(days=1)
+    default_start = default_end - timedelta(days=730)
+
+    parser.add_argument("--start", default=default_start.isoformat(), help="Start date (YYYY-MM-DD)")
+    parser.add_argument("--end", default=default_end.isoformat(), help="End date (YYYY-MM-DD)")
+    parser.add_argument(
+        "--mode",
+        choices=["daily", "1m"],
+        default="daily",
+        help="Backtest mode: daily trend+RSI(2) swing (default) or 1m intraday",
+    )
+    parser.add_argument(
+        "--slippage",
+        type=float,
+        default=config.DEFAULT_SLIPPAGE_PER_SHARE,
+        help="Slippage per share per side ($)",
+    )
+    args = parser.parse_args()
+
+    client = TradierClient()
+    if args.mode == "daily":
+        daily_bars = fetch_daily_bars(
+            start_date=args.start,
+            end_date=args.end,
+            symbol=config.SYMBOL,
+            client=client,
+            use_cache=True,
+        )
+        summary = run_daily_rsi2_backtest(
+            bars=daily_bars,
+            slippage_per_share=args.slippage,
+        )
+        print(format_performance_report(summary))
+
+        if len(daily_bars) > DAILY_WARMUP_BARS:
+            active_df = daily_bars.iloc[DAILY_WARMUP_BARS:].reset_index(drop=True)
+            bh_start_px = float(active_df.iloc[0]["open"])
+            bh_end_px = float(active_df.iloc[-1]["close"])
+            bh_return_pct = ((bh_end_px - bh_start_px) / bh_start_px) * 100.0
+            bh_full_pnl = (config.STARTING_BALANCE / bh_start_px) * (bh_end_px - bh_start_px)
+            print("\n=== Buy & Hold AAPL Benchmark (Same Active Window) ===")
+            print(f"Start -> End Price : ${bh_start_px:.2f} -> ${bh_end_px:.2f}")
+            print(f"AAPL Return        : {bh_return_pct:+.2f}% (${bh_full_pnl:+.2f} on ${config.STARTING_BALANCE:.2f})")
+    else:
+        historical_bars = fetch_multi_session_bars(
+            start_date=args.start,
+            end_date=args.end,
+            symbol=config.SYMBOL,
+            client=client,
+            use_cache=True,
+        )
+        summary = run_backtest(
+            bars=historical_bars,
+            slippage_per_share=args.slippage,
+        )
+        print(format_performance_report(summary))
+
+        
