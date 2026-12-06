@@ -189,7 +189,7 @@ def run_backtest(
 
 def run_daily_rsi2_backtest(
     bars: pd.DataFrame,
-    starting_balance: float = config.STARTING_BALANCE,
+    starting_balance: float = 50000.0,
     shares: Optional[int] = None,
     allocation_pct: float = 0.99,
     rsi_entry_threshold: float = 35.0,
@@ -197,7 +197,7 @@ def run_daily_rsi2_backtest(
     slippage_per_share: float = config.DEFAULT_SLIPPAGE_PER_SHARE,
     log_file: str | Path = config.BACKTEST_LOG_FILE,
 ) -> Dict[str, Any]:
-    """Run causal daily trend-following + RSI(2) dip backtest with 99% whole-share sizing."""
+    """Run causal daily trend-following + RSI(2) dip backtest with $50k balance & 99% sizing."""
     reset_log(log_file)
     risk = RiskManager(starting_balance=starting_balance)
 
@@ -405,10 +405,11 @@ if __name__ == "__main__":
             bh_start_px = float(active_df.iloc[0]["open"])
             bh_end_px = float(active_df.iloc[-1]["close"])
             bh_return_pct = ((bh_end_px - bh_start_px) / bh_start_px) * 100.0
-            bh_full_pnl = (config.STARTING_BALANCE / bh_start_px) * (bh_end_px - bh_start_px)
+            bh_start_bal = 50000.0
+            bh_full_pnl = (bh_start_bal / bh_start_px) * (bh_end_px - bh_start_px)
             print("\n=== Buy & Hold AAPL Benchmark (Same Active Window) ===")
             print(f"Start -> End Price : ${bh_start_px:.2f} -> ${bh_end_px:.2f}")
-            print(f"AAPL Return        : {bh_return_pct:+.2f}% (${bh_full_pnl:+.2f} on ${config.STARTING_BALANCE:.2f})")
+            print(f"AAPL Return        : {bh_return_pct:+.2f}% (${bh_full_pnl:+.2f} on ${bh_start_bal:,.2f})")
     else:
         historical_bars = fetch_multi_session_bars(start_date=args.start, end_date=args.end, symbol=config.SYMBOL, client=client, use_cache=True)
         summary = run_backtest(bars=historical_bars, slippage_per_share=args.slippage)
